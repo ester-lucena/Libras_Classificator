@@ -1,3 +1,5 @@
+import numpy as np
+from contextlib import nullcontext
 import cv2
 import mediapipe as mp
 import csv
@@ -37,13 +39,14 @@ def baixar_modelo():
         print("Modelo já existe.")
 
 
-def extrair_landmarks(video_path, output_path):
+
+def extrair_landmarks(video_path, output_path=None):
 
     cap = cv2.VideoCapture(str(video_path))
 
     if not cap.isOpened():
         print(f"Erro ao abrir vídeo: {video_path}")
-        return
+        return None
 
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -55,7 +58,6 @@ def extrair_landmarks(video_path, output_path):
     print(f"Total de frames: {total_frames}")
     print(f"FPS: {fps:.2f}")
 
-    # Configuração do MediaPipe Tasks
     BaseOptions = mp.tasks.BaseOptions
     HandLandmarker = mp.tasks.vision.HandLandmarker
     HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
@@ -73,33 +75,35 @@ def extrair_landmarks(video_path, output_path):
     )
 
     num_landmarks = 21 * 3
+    rows = []
+    frame_idx = 0
 
     try:
+
+        context = (
+            open(output_path, "w", newline="", encoding="utf-8")
+            if output_path is not None
+            else nullcontext(None)
+        )
+
         with HandLandmarker.create_from_options(options) as landmarker:
 
-            with open(
-                output_path,
-                "w",
-                newline="",
-                encoding="utf-8"
-            ) as arquivo:
+            with context as arquivo:
 
-                writer = csv.writer(arquivo)
+                writer = csv.writer(arquivo) if arquivo else None
 
-                # Cabeçalho
-                header = ["frame"]
+                if writer:
+                    header = ["frame"]
 
-                for lado in ["esquerda", "direita"]:
-                    for i in range(21):
-                        header.extend([
-                            f"{lado}_x{i}",
-                            f"{lado}_y{i}",
-                            f"{lado}_z{i}"
-                        ])
+                    for lado in ["esquerda", "direita"]:
+                        for i in range(21):
+                            header.extend([
+                                f"{lado}_x{i}",
+                                f"{lado}_y{i}",
+                                f"{lado}_z{i}"
+                            ])
 
-                writer.writerow(header)
-
-                frame_idx = 0
+                    writer.writerow(header)
 
                 while True:
 
@@ -108,19 +112,16 @@ def extrair_landmarks(video_path, output_path):
                     if not ret:
                         break
 
-                    # Converte BGR para RGB
                     rgb = cv2.cvtColor(
                         frame,
                         cv2.COLOR_BGR2RGB
                     )
 
-                    # Cria imagem para o MediaPipe
                     mp_image = mp.Image(
                         image_format=mp.ImageFormat.SRGB,
                         data=rgb
                     )
 
-                    # Timestamp em milissegundos
                     timestamp_ms = int(
                         frame_idx * 1000 / fps
                     )
@@ -153,12 +154,16 @@ def extrair_landmarks(video_path, output_path):
 
                             if label == "Left":
                                 esquerda = pontos
+
                             elif label == "Right":
                                 direita = pontos
 
-                    writer.writerow(
-                        [frame_idx] + esquerda + direita
-                    )
+                    row = [frame_idx] + esquerda + direita
+
+                    rows.append(row)
+
+                    if writer:
+                        writer.writerow(row)
 
                     frame_idx += 1
 
@@ -171,8 +176,14 @@ def extrair_landmarks(video_path, output_path):
         cap.release()
 
     print("\nExtração concluída!")
-    print(f"Arquivo salvo: {output_path}")
     print(f"Frames extraídos: {frame_idx}")
+
+    if not rows:
+        return None
+
+    # Retorna somente as 126 características,
+    # descartando o índice do frame.
+    return np.array(rows, dtype=np.float32)[:, 1:]
 
 
 if __name__ == "__main__":
@@ -187,16 +198,16 @@ if __name__ == "__main__":
 
     FEATURES_DIR.mkdir(exist_ok=True)
 
-for i, video in enumerate(videos, start=1):
+    for i, video in enumerate(videos, start=1):
 
-    output = FEATURES_DIR / f"{video.stem}.csv"
+        output = FEATURES_DIR / f"{video.stem}.csv"
 
-    if output.exists():
-        print(f"[{i}/{len(videos)}] Já processado: {video.name}")
-        continue
+        if output.exists():
+            print(f"[{i}/{len(videos)}] Já processado: {video.name}")
+            continue
 
-    print(f"\n[{i}/{len(videos)}] Iniciando extração...")
+        print(f"\n[{i}/{len(videos)}] Iniciando extração...")
 
-    extrair_landmarks(video, output)
+        extrair_landmarks(video, output)
 
-print("\nExtração de todo o dataset concluída!")
+    print("\nExtração de todo o dataset concluída!")
