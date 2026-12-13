@@ -4,236 +4,230 @@ import numpy as np
 import pandas as pd
 
 from pathlib import Path
-from collections import Counter
 
-# Caminhos
+# Configuracoes
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-FEATURES_DIR = PROJECT_DIR / "features"
+
+INPUT_FILE = PROJECT_DIR / "processed_data.pkl"
+
 RESULTS_DIR = PROJECT_DIR / "results"
 
-RESULTS_DIR.mkdir(exist_ok=True)
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Configurações
-NUM_FRAMES = 60
-NUM_FEATURES = 126
+OUTPUT_FILE = RESULTS_DIR / "libras_dataset.npz"
 
-# Separação por sinalizador
-TRAIN_SIGNERS = ["01", "02", "05", "06", "08", "10"]
-VAL_SIGNERS = ["11"]
-TEST_SIGNERS = ["12"]
+METADATA_FILE = RESULTS_DIR / "metadata.json"
 
+SEQUENCE_LENGTH = 60
 
-def identificar_video(nome):
+FEATURES_PER_FRAME = 225
 
-    resultado = re.match(
-        r"^\d+(.+?)Sinalizador(\d+)-(\d+)\.csv$",
-        nome
-    )
+# Identificar sinalizador
+def identificar_sinalizador(filename):
 
-    if not resultado:
-        raise ValueError(f"Nome de arquivo inválido: {nome}")
+    match = re.search(r"Sinalizador(\d+)", filename)
 
-    classe = resultado.group(1)
-    sinalizador = resultado.group(2)
+    if match:
+        return match.group(1)
 
-    return classe, sinalizador
+    raise ValueError(f"Nao foi possivel identificar o sinalizador: {filename}")
 
+# Ajustar sequencia para 60 frames
+def ajustar_sequencia(landmarks):
 
-def ajustar_sequencia(dados, num_frames=NUM_FRAMES):
+    sequence = np.asarray(landmarks, dtype=np.float32)
 
-    quantidade_frames = len(dados)
+    if sequence.ndim != 2:
+        raise ValueError(f"Formato de landmarks invalido: {sequence.shape}")
 
-    if quantidade_frames == 0:
-        raise ValueError("Vídeo sem frames.")
+    if sequence.shape[0] == 0:
+        raise ValueError("Sequencia sem frames.")
 
-    # Índices distribuídos ao longo do vídeo
-    indices = np.linspace(
-        0,
-        quantidade_frames - 1,
-        num_frames
-    )
-
-    # Interpolação temporal
-    sequencia = np.zeros(
-        (num_frames, dados.shape[1]),
-        dtype=np.float32
-    )
-
-    for coluna in range(dados.shape[1]):
-        sequencia[:, coluna] = np.interp(
-            indices,
-            np.arange(quantidade_frames),
-            dados[:, coluna]
+    if sequence.shape[1] != FEATURES_PER_FRAME:
+        raise ValueError(f"Esperado {FEATURES_PER_FRAME} valores por frame, "
+            f"recebido {sequence.shape[1]}"
         )
 
-    return sequencia
+    # Selecionando os 60 frames distribuidos pelo video
 
+    # Repete frames quando o video possui menos de 60
+    indices = np.linspace(0, len(sequence) - 1, SEQUENCE_LENGTH).astype(int)
 
-def carregar_videos():
+    sequence = sequence[indices]
 
+    return sequence
+
+# Preparar dataset
+def preparar_dataset():
+    print("Carregando processed_data.pkl...")
+
+    data = pd.read_pickle(INPUT_FILE)
+
+    print("Videos encontrados:", len(data))
+
+    # Identificar sinalizadores
+    data["signer"] = data["filename"].apply(identificar_sinalizador)
+
+    # Identificar classes e atribuir indices
+    classes = sorted(data["class"].dropna().unique())
+
+    class_to_idx = {classe: index
+        for index, classe in enumerate(classes)
+    }
+
+    data["label"] = data["class"].map(class_to_idx)
+
+    print("\nClasses:", classes)
+
+    print("Quantidade de classes:", len(classes))
+
+    # Converter landmarks em sequencias
     X = []
-    classes = []
-    sinalizadores = []
-    nomes_arquivos = []
+    y = []
+    signers = []
+    filenames = []
 
-    arquivos = sorted(FEATURES_DIR.glob("*.csv"))
+    print("\nPreparando sequencias...")
 
-    if not arquivos:
-        raise FileNotFoundError(
-            "Nenhum CSV encontrado na pasta features."
-        )
+    for index, row in data.iterrows():
+        landmarks = row["landmarks"]
 
-    print(f"Encontrados {len(arquivos)} arquivos CSV.")
+        if not isinstance(landmarks, list) or len(landmarks) == 0:
+            raise ValueError(f"Landmarks ausentes: {row['filename']}")
 
-    for i, arquivo in enumerate(arquivos, start=1):
+        sequence = ajustar_sequencia(landmarks)
 
-        classe, sinalizador = identificar_video(arquivo.name)
+        X.append(sequence)
+        y.append(int(row["label"]))
 
-        df = pd.read_csv(arquivo)
+        signers.append(row["signer"])
+        filenames.append(row["filename"])
 
-        # Remove a coluna frame e mantém somente as coordenadas
-        dados = df.iloc[:, 1:].to_numpy(dtype=np.float32)
+        if (index + 1) % 100 == 0:
+            print(f"Processados: {index + 1}/{len(data)}")
 
-        if dados.shape[1] != NUM_FEATURES:
-            raise ValueError(
-                f"{arquivo.name}: esperado {NUM_FEATURES} "
-                f"features, encontrado {dados.shape[1]}."
-            )
+    X = np.asarray(X, dtype=np.float32)
+    y = np.asarray(y, dtype=np.int64)
 
-        if not np.isfinite(dados).all():
-            raise ValueError(
-                f"Valores inválidos encontrados em {arquivo.name}"
-            )
+    signers = np.asarray(signers)
+    filenames = np.asarray(filenames)
 
-        # Ajusta todos os vídeos para 60 frames
-        sequencia = ajustar_sequencia(dados)
-
-        X.append(sequencia)
-        classes.append(classe)
-        sinalizadores.append(sinalizador)
-        nomes_arquivos.append(arquivo.name)
-
-        if i % 100 == 0:
-            print(f"Vídeos carregados: {i}/{len(arquivos)}")
-
-    return (
-        np.array(X, dtype=np.float32),
-        np.array(classes),
-        np.array(sinalizadores),
-        np.array(nomes_arquivos)
-    )
-
-
-def separar_dados(X, y, signers, filenames, class_names):
-
-    conjuntos = {
-        "train": TRAIN_SIGNERS,
-        "val": VAL_SIGNERS,
-        "test": TEST_SIGNERS
-    }
-
-    dados_separados = {}
-
-    for nome, lista_sinalizadores in conjuntos.items():
-
-        indices = np.where(
-            np.isin(signers, lista_sinalizadores)
-        )[0]
-
-        dados_separados[f"X_{nome}"] = X[indices]
-        dados_separados[f"y_{nome}"] = y[indices]
-        dados_separados[f"signers_{nome}"] = signers[indices]
-        dados_separados[f"filenames_{nome}"] = filenames[indices]
-
-        print(f"\n{nome.upper()}:")
-        print(f"Vídeos: {len(indices)}")
-        print(f"Sinalizadores: {lista_sinalizadores}")
-
-        classes_presentes = set(y[indices])
-
-        classes_esperadas = set(range(len(class_names)))
-
-        if classes_presentes != classes_esperadas:
-            raise ValueError(
-                f"O conjunto {nome} não possui todas as classes."
-            )
-
-    return dados_separados
-
-
-def main():
-
-    print("=== PREPARAÇÃO DO DATASET ===")
-
-    X, classes, signers, filenames = carregar_videos()
-
-    # Cria um número para cada classe
-    class_names = sorted(set(classes))
-
-    class_to_index = {
-        nome: indice
-        for indice, nome in enumerate(class_names)
-    }
-
-    y = np.array(
-        [class_to_index[classe] for classe in classes],
-        dtype=np.int64
-    )
-
-    print("\n=== DIMENSÕES DOS DADOS ===")
+    print("\nShape geral:")
     print("X:", X.shape)
     print("y:", y.shape)
-    print("Classes:", len(class_names))
 
-    # Separa treinamento, validação e teste
-    dados = separar_dados(
-        X,
-        y,
-        signers,
-        filenames,
-        class_names
+    # Dividir dataset por sinalizador
+    train_signers = ["01", "02", "05", "06", "08", "10"]
+    val_signers = ["11"]
+    test_signers = ["12"]
+
+    train_mask = np.isin(signers, train_signers)
+    val_mask = np.isin(signers, val_signers)
+    test_mask = np.isin(signers, test_signers)
+
+    X_train = X[train_mask]
+    y_train = y[train_mask]
+
+    signers_train = signers[train_mask]
+    filenames_train = filenames[train_mask]
+
+    X_val = X[val_mask]
+    y_val = y[val_mask]
+
+    signers_val = signers[val_mask]
+    filenames_val = filenames[val_mask]
+
+    X_test = X[test_mask]
+    y_test = y[test_mask]
+
+    signers_test = signers[test_mask]
+    filenames_test = filenames[test_mask]
+
+    # Verificar divisao e evitar vazamento de dados
+    if len(X_train) + len(X_val) + len(X_test) != len(X):
+        raise ValueError("Existem videos sem divisao de sinalizador.")
+
+    if set(signers_train) & set(signers_val):
+        raise ValueError("Vazamento entre treino e validacao!")
+
+    if set(signers_train) & set(signers_test):
+        raise ValueError("Vazamento entre treino e teste!")
+
+    if set(signers_val) & set(signers_test):
+        raise ValueError("Vazamento entre validacao e teste!")
+
+    # Mostrar resultados da divisao
+    print("\n-----------------------------------")
+    print("RESULTADO DA PREPARACAO")
+    print("-----------------------------------")
+
+    print("\nTreinamento:")
+    print("X_train:", X_train.shape)
+    print("y_train:", y_train.shape)
+    print("Sinalizadores:", np.unique(signers_train))
+
+    print("\nValidacao:")
+    print("X_val:", X_val.shape)
+    print("y_val:", y_val.shape)
+    print("Sinalizadores:", np.unique(signers_val))
+
+    print("\nTeste:")
+    print("X_test:", X_test.shape)
+    print("y_test:", y_test.shape)
+    print("Sinalizadores:", np.unique(signers_test))
+
+    # Salvar dataset preparado
+    np.savez_compressed(OUTPUT_FILE,
+        X_train=X_train,
+        y_train=y_train,
+        signers_train=signers_train,
+        filenames_train=filenames_train,
+
+        X_val=X_val,
+        y_val=y_val,
+        signers_val=signers_val,
+        filenames_val=filenames_val,
+
+        X_test=X_test,
+        y_test=y_test,
+        signers_test=signers_test,
+        filenames_test=filenames_test
     )
 
-    # Salva os conjuntos
-    output_path = RESULTS_DIR / "libras_dataset.npz"
+    # Salvar metadados do dataset
+    metadata = {"classes": classes,
 
-    np.savez_compressed(
-        output_path,
-        **dados
-    )
+        "class_to_idx": class_to_idx,
 
-    # Salva informações das classes
-    metadata = {
-        "num_classes": len(class_names),
-        "class_names": class_names,
-        "num_frames": NUM_FRAMES,
-        "num_features": NUM_FEATURES,
-        "train_signers": TRAIN_SIGNERS,
-        "val_signers": VAL_SIGNERS,
-        "test_signers": TEST_SIGNERS
+        "num_classes": len(classes),
+
+        "sequence_length": SEQUENCE_LENGTH,
+
+        "features_per_frame": FEATURES_PER_FRAME,
+
+        "train_signers": train_signers,
+
+        "val_signers": val_signers,
+
+        "test_signers": test_signers,
+
+        "total_videos": len(X),
+
+        "train_videos": len(X_train),
+
+        "val_videos": len(X_val),
+
+        "test_videos": len(X_test)
     }
 
-    metadata_path = RESULTS_DIR / "metadata.json"
+    with open(METADATA_FILE, "w", encoding="utf-8") as file:
+        json.dump(metadata, file, ensure_ascii=False, indent=4)
 
-    with open(metadata_path, "w", encoding="utf-8") as arquivo:
-        json.dump(
-            metadata,
-            arquivo,
-            ensure_ascii=False,
-            indent=4
-        )
+    print("\nArquivos salvos com sucesso!")
 
-    print("\n=== DISTRIBUIÇÃO DAS CLASSES ===")
+    print(OUTPUT_FILE)
+    print(METADATA_FILE)
 
-    for classe, quantidade in sorted(
-        Counter(classes).items()
-    ):
-        print(f"{classe}: {quantidade} vídeos")
-
-    print("\n=== CONCLUÍDO ===")
-    print(f"Dataset salvo em: {output_path}")
-    print(f"Metadados salvos em: {metadata_path}")
-
-
+# Executar preparacao do dataset
 if __name__ == "__main__":
-    main()
+    preparar_dataset()
