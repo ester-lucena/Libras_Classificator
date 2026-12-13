@@ -5,34 +5,127 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
-from sklearn.metrics import confusion_matrix
 
 # Configuracoes
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-DATASET_FILE = PROJECT_DIR / "results" / "libras_dataset_v2.npz"
+DATASET_FILE = PROJECT_DIR / "results" / "libras_dataset_v3.npz"
+METADATA_FILE = PROJECT_DIR / "results" / "metadata.json"
 
-MODEL_DIR = PROJECT_DIR / "models"
-MODEL_DIR.mkdir(exist_ok=True)
+MODELS_DIR = PROJECT_DIR / "models"
+RESULTS_DIR = PROJECT_DIR / "results"
 
-MODEL_FILE = MODEL_DIR / "mlp_pose_maos_v2.pth"
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-SEQUENCE_LENGTH = 15
-
-FEATURES_PER_FRAME = 225
+MODEL_PATH = MODELS_DIR / "mlp_pose_maos_v3.pth"
+CONFUSION_PATH = RESULTS_DIR / "mlp_v3_confusion_matrix.npy"
 
 BATCH_SIZE = 32
-
 EPOCHS = 100
-
 LEARNING_RATE = 0.0005
-
 WEIGHT_DECAY = 0.001
+PATIENCE = 15
+
+SEQUENCE_LENGTH = 15
+FEATURES_PER_FRAME = 225
+
+SEED = 42
+
+torch.manual_seed(SEED)
+np.random.seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Definicao do modelo MLP
-class MLP(nn.Module):
+print("Dispositivo:", DEVICE)
+
+# Carregar dataset
+print("\nCarregando dataset...")
+
+dataset = np.load(DATASET_FILE)
+
+X_train = dataset["X_train"].astype(np.float32)
+y_train = dataset["y_train"].astype(np.int64)
+
+X_val = dataset["X_val"].astype(np.float32)
+y_val = dataset["y_val"].astype(np.int64)
+
+X_test = dataset["X_test"].astype(np.float32)
+y_test = dataset["y_test"].astype(np.int64)
+
+# Carregar informacoes das classes
+with open(METADATA_FILE, "r", encoding="utf-8") as f:
+    metadata = json.load(f)
+
+NUM_CLASSES = metadata["num_classes"]
+CLASSES = metadata["classes"]
+
+print("Classes:", NUM_CLASSES)
+
+print("Treino:", X_train.shape)
+print("Validacao:", X_val.shape)
+print("Teste:", X_test.shape)
+
+# Reduzir quantidade de frames por video
+def reduzir_sequencia(X):
+    # Selecionar frames distribuidos ao longo do video
+    indices = np.linspace(0, X.shape[1] - 1, SEQUENCE_LENGTH).astype(int)
+
+    return X[:, indices, :]
+
+X_train = reduzir_sequencia(X_train)
+X_val = reduzir_sequencia(X_val)
+X_test = reduzir_sequencia(X_test)
+
+print("\nDepois da reducao temporal:")
+print("Treino:", X_train.shape)
+print("Validacao:", X_val.shape)
+print("Teste:", X_test.shape)
+
+# Normalizando os dados usando estatisticas do treinamento
+
+# Calcular media e desvio apenas no treinamento
+# Usar os mesmos valores na validacao e no teste
+mean = X_train.mean(axis=(0, 1), keepdims=True)
+std = X_train.std(axis=(0, 1), keepdims=True)
+
+# Evitar divisao por zero
+std = np.maximum(std, 1e-6)
+
+# Aplicar normalizacao nos tres conjuntos
+X_train = (X_train - mean) / std
+X_val = (X_val - mean) / std
+X_test = (X_test - mean) / std
+
+# Transformar sequencias em vetores
+X_train = X_train.reshape(len(X_train), -1)
+X_val = X_val.reshape(len(X_val), -1)
+X_test = X_test.reshape(len(X_test), -1)
+
+INPUT_SIZE = X_train.shape[1]
+
+print("\nEntrada final:", INPUT_SIZE)
+
+# Criar carregadores de dados
+def criar_loader(X, y, shuffle=False):
+    # Converter dados em tensores
+    X_tensor = torch.tensor(X, dtype=torch.float32)
+    y_tensor = torch.tensor(y, dtype=torch.long)
+
+    # Agrupar dados e classes correspondentes
+    dataset = TensorDataset(X_tensor, y_tensor)
+
+    # Criar lotes para treinamento ou avaliacao
+    return DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=shuffle)
+
+train_loader = criar_loader(X_train, y_train, True)
+val_loader = criar_loader(X_val, y_val)
+test_loader = criar_loader(X_test, y_test)
+
+# Definir modelo MLP V2
+class LibrasMLPv2(nn.Module):
     def __init__(self, input_size, num_classes):
         super().__init__()
 
@@ -49,40 +142,28 @@ class MLP(nn.Module):
             nn.Linear(128, 64),
             nn.GELU(),
             nn.Dropout(0.2),
+
             nn.Linear(64, num_classes)
         )
 
     def forward(self, x):
         return self.network(x)
 
-# Selecionar 15 frames distribuidos pelo video
-def select_frames(X, sequence_length):
-    indices = np.linspace(0,X.shape[1] - 1,sequence_length).astype(int)
+# Criar modelo
+model = LibrasMLPv2(INPUT_SIZE, NUM_CLASSES).to(DEVICE)
 
-    return X[:, indices, :]
+print("\nParametros do modelo:", sum(p.numel() for p in model.parameters()))
 
-# Normalizar os dados usando as estatisticas do treino
-def normalize_data(X_train, X_val, X_test):
-    # Calcular media e desvio padrao do conjunto de treino
-    mean = X_train.mean(axis=(0, 1), keepdims=True)
+# Configurar funcao de perda e otimizador
+criterion = nn.CrossEntropyLoss()
 
-    std = X_train.std(axis=(0, 1), keepdims=True)
+optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
 
-    # Evitar divisao por zero
-    std = np.clip(std, 1e-6, None)
+# Reduzir taxa de aprendizado quando a validacao parar de melhorar
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=5)
 
-    # Aplicar a mesma normalizacao nos tres conjuntos
-    X_train = (X_train - mean) / std
-    X_val = (X_val - mean) / std
-    X_test = (X_test - mean) / std
-
-    return (X_train, X_val,X_test,
-        mean.astype(np.float32),
-        std.astype(np.float32)
-    )
-
-# Avaliar o modelo e calcular as metricas
-def evaluate(model, loader, criterion):
+# Avaliar modelo
+def avaliar(loader):
     model.eval()
 
     total_loss = 0
@@ -100,230 +181,153 @@ def evaluate(model, loader, criterion):
             y = y.to(DEVICE)
 
             outputs = model(X)
+
             loss = criterion(outputs, y)
-            total_loss += loss.item() * X.size(0)
 
-            # Selecionar a classe com maior probabilidade
+            total_loss += loss.item() * y.size(0)
+
+            # Selecionar classe prevista pelo modelo
             predictions = outputs.argmax(dim=1)
-            correct += (predictions == y).sum().item()
 
+            correct += (predictions == y).sum().item()
             total += y.size(0)
 
             # Guardar previsoes e classes reais
-            all_predictions.extend(
-                predictions.cpu().numpy()
-            )
-
-            all_labels.extend(
-                y.cpu().numpy()
-            )
+            all_predictions.extend(predictions.cpu().numpy())
+            all_labels.extend(y.cpu().numpy())
 
     return (total_loss / total, correct / total,
-        np.array(all_predictions),
-        np.array(all_labels)
+        np.array(all_labels),
+        np.array(all_predictions)
     )
 
-# Executar treinamento do modelo
-if __name__ == "__main__":
-    print("-" * 70)
-    print("TREINAMENTO MLP V2")
-    print("-" * 70)
+# Treinar modelo
+best_val_accuracy = -1
+best_val_loss = float("inf")
+epochs_without_improvement = 0
 
-    print("Dispositivo:", DEVICE)
+print("\nIniciando treinamento MLP V3...\n")
 
-    # Carregar dataset preparado
-    data = np.load(DATASET_FILE, allow_pickle=True)
+for epoch in range(EPOCHS):
+    model.train()
 
-    X_train = data["X_train"].astype(np.float32)
-    y_train = data["y_train"].astype(np.int64)
+    running_loss = 0
+    correct = 0
+    total = 0
 
-    X_val = data["X_val"].astype(np.float32)
-    y_val = data["y_val"].astype(np.int64)
+    # Treinar modelo com os dados em lotes
+    for X, y in train_loader:
+        X = X.to(DEVICE)
+        y = y.to(DEVICE)
 
-    X_test = data["X_test"].astype(np.float32)
-    y_test = data["y_test"].astype(np.int64)
+        optimizer.zero_grad()
 
-    # Carregar informacoes das classes
-    with open(PROJECT_DIR / "results" / "metadata.json", "r", encoding="utf-8") as f:
-        metadata = json.load(f)
+        outputs = model(X)
 
-    classes = metadata["classes"]
+        loss = criterion(outputs, y)
 
-    print("\nDataset:")
-    print("Treino:", X_train.shape)
-    print("Validação:", X_val.shape)
-    print("Teste:", X_test.shape)
+        # Calcular gradientes e atualizar pesos
+        loss.backward()
 
-    print("Classes:", len(classes))
+        optimizer.step()
 
-    # Selecionar 15 frames de cada video
-    X_train = select_frames(X_train, SEQUENCE_LENGTH)
+        running_loss += loss.item() * y.size(0)
 
-    X_val = select_frames(X_val, SEQUENCE_LENGTH)
+        # Contar previsoes corretas
+        predictions = outputs.argmax(dim=1)
 
-    X_test = select_frames(X_test, SEQUENCE_LENGTH)
+        correct += (predictions == y).sum().item()
+        total += y.size(0)
 
-    # Normalizar os dados
-    (X_train, X_val, X_test, mean, std) = normalize_data(X_train, X_val, X_test)
+    # Calcular metricas do treinamento
+    train_loss = running_loss / total
+    train_accuracy = correct / total
 
-    # Transformar sequencias em vetores para entrada do MLP
-    X_train = X_train.reshape(X_train.shape[0], -1)
-    X_val = X_val.reshape(X_val.shape[0], -1)
-    X_test = X_test.reshape(X_test.shape[0], -1)
+    # Avaliar desempenho com dados de validacao
+    val_loss, val_accuracy, _, _ = avaliar(val_loader)
 
-    input_size = X_train.shape[1]
+    # Atualizar taxa de aprendizado
+    scheduler.step(val_loss)
 
-    num_classes = len(classes)
+    current_lr = optimizer.param_groups[0]["lr"]
 
-    print("\nEntrada MLP:", input_size)
+    print(f"Epoch [{epoch + 1}/{EPOCHS}] "
+        f"Train Loss: {train_loss:.4f} "
+        f"Train Acc: {train_accuracy:.4f} "
+        f"Val Loss: {val_loss:.4f} "
+        f"Val Acc: {val_accuracy:.4f} "
+        f"LR: {current_lr:.6f}"
+    )
 
-    # Converter dados para tensores
-    train_dataset = TensorDataset(torch.tensor(X_train), torch.tensor(y_train))
-    val_dataset = TensorDataset(torch.tensor(X_val), torch.tensor(y_val))
-    test_dataset = TensorDataset(torch.tensor(X_test), torch.tensor(y_test))
+    # Salvar melhor modelo pela acuracia de validacao
+    if val_accuracy > best_val_accuracy:
+        best_val_accuracy = val_accuracy
+        best_val_loss = val_loss
 
-    # Criar carregadores de dados para cada conjunto
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
+        epochs_without_improvement = 0
 
-    # Criar modelo e configurar treinamento
-    model = MLP(input_size, num_classes).to(DEVICE)
-    criterion = nn.CrossEntropyLoss()
-
-    # Otimizador com controle de taxa de aprendizado e regularizacao
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
-
-    # Reduzir taxa de aprendizado quando a perda de validacao parar de melhorar
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=5)
-
-    # Acompanhar melhor resultado da validacao
-    best_val_accuracy = 0
-    best_val_loss = float("inf")
-    best_epoch = 0
-
-    # Treinar modelo por epocas
-    for epoch in range(EPOCHS):
-        model.train()
-
-        total_loss = 0
-        correct = 0
-        total = 0
-
-        # Treinar modelo com os dados em lotes
-        for X, y in train_loader:
-            X = X.to(DEVICE)
-            y = y.to(DEVICE)
-
-            optimizer.zero_grad()
-
-            outputs = model(X)
-
-            loss = criterion(outputs, y)
-
-            # Calcular gradientes e atualizar pesos
-            loss.backward()
-
-            optimizer.step()
-
-            total_loss += loss.item() * X.size(0)
-
-            # Calcular quantidade de previsoes corretas
-            predictions = outputs.argmax(dim=1)
-
-            correct += (predictions == y).sum().item()
-
-            total += y.size(0)
-
-        # Calcular metricas de treinamento
-        train_loss = total_loss / total
-        train_accuracy = correct / total
-
-        # Avaliar desempenho com dados de validacao
-        val_loss, val_accuracy, _, _ = evaluate(model, val_loader, criterion)
-
-        # Atualizar taxa de aprendizado com base na validacao
-        scheduler.step(val_loss)
-
-        print(f"Epoch {epoch + 1:03d}/{EPOCHS} | "
-            f"Train Loss: {train_loss:.4f} | "
-            f"Train Acc: {train_accuracy:.4f} | "
-            f"Val Loss: {val_loss:.4f} | "
-            f"Val Acc: {val_accuracy:.4f}"
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "input_size": INPUT_SIZE,
+                "num_classes": NUM_CLASSES,
+                "classes": CLASSES,
+                "epoch": epoch + 1,
+                "val_accuracy": val_accuracy,
+                "mean": mean,
+                "std": std,
+                "sequence_length": SEQUENCE_LENGTH
+            },
+            MODEL_PATH
         )
 
-        # Salvar modelo quando a acuracia de validacao melhorar
-        if val_accuracy > best_val_accuracy:
-            best_val_accuracy = val_accuracy
-            best_val_loss = val_loss
-            best_epoch = epoch + 1
+        print("Melhor modelo salvo!")
+    else:
+        # Contar epocas sem melhora na validacao
+        epochs_without_improvement += 1
 
-            torch.save(
-                {
-                    "state_dict": model.state_dict(),
-                    "input_size": input_size,
-                    "num_classes": num_classes,
-                    "classes": classes,
-                    "epoch": best_epoch,
-                    "val_accuracy": best_val_accuracy,
-                    "val_loss": best_val_loss,
-                    "mean": mean,
-                    "std": std,
-                    "sequence_length": SEQUENCE_LENGTH,
-                    "features_per_frame": FEATURES_PER_FRAME,
-                    "normalization": "shoulder_center_and_scale",
-                    "model_version": "v3"
-                },
-                MODEL_FILE
-            )
+    # Encerrar treinamento se nao houver melhora por varias epocas
+    if epochs_without_improvement >= PATIENCE:
+        print("\nEarly stopping!")
+        break
 
-    # Avaliar melhor modelo com dados de teste
-    print("\n" + "-" * 70)
-    print("AVALIACAO FINAL MLP V2")
-    print("-" * 70)
+# Avaliar melhor modelo com dados de teste
+print("\nCarregando melhor modelo...")
 
-    # Carregar pesos do melhor modelo salvo
-    checkpoint = torch.load(MODEL_FILE, map_location=DEVICE, weights_only=False)
+checkpoint = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=False)
+model.load_state_dict(checkpoint["model_state_dict"])
 
-    model.load_state_dict(checkpoint["state_dict"])
+test_loss, test_accuracy, labels, predictions = avaliar(test_loader)
 
-    # Calcular metricas finais do conjunto de teste
-    test_loss, test_accuracy, predictions, labels = evaluate(model, test_loader, criterion)
+# Gerar matriz de confusao
+confusion = np.zeros((NUM_CLASSES, NUM_CLASSES), dtype=np.int64)
 
-    print("\nMelhor epoch:", best_epoch)
-    print("Melhor Val Accuracy:", best_val_accuracy)
-    print("Melhor Val Loss:", best_val_loss)
+# Contar previsoes para cada classe real
+for true_label, predicted_label in zip(labels,predictions):
+    confusion[true_label, predicted_label] += 1
 
-    print("Test Loss:", test_loss)
-    print("Test Accuracy:", test_accuracy)
+# Salvar matriz para analise posterior
+np.save(CONFUSION_PATH, confusion)
 
-    # Gerar matriz de confusao para analisar erros
-    matrix = confusion_matrix(labels, predictions, labels=np.arange(num_classes))
+# Mostrar resultados finais
+print("\n----------------------------------")
+print("RESULTADO FINAL - MLP V3")
+print("----------------------------------")
 
-    print("\nMatriz de confusao:")
-    print(matrix)
+print("Melhor epoch:", checkpoint["epoch"])
 
-    # Calcular acuracia individual de cada classe
-    print("\nDESEMPENHO POR CLASSE")
-    print("-" * 70)
+print(f"Melhor Val Accuracy: " 
+      f"{best_val_accuracy:.4f}")
 
-    for i, class_name in enumerate(classes):
-        # Selecionar videos pertencentes a classe atual
-        mask = labels == i
+print(f"Melhor Val Loss: " 
+      f"{best_val_loss:.4f}")
 
-        class_total = mask.sum()
+print(f"Test Loss: {test_loss:.4f}")
+print(f"Test Accuracy: {test_accuracy:.4f}")
 
-        # Contar previsoes corretas da classe
-        class_correct = (predictions[mask] == labels[mask]).sum()
+print("\nMatriz de confusao:")
+print(confusion)
 
-        # Calcular acuracia da classe
-        accuracy = (class_correct / class_total if class_total > 0 else 0)
-
-        print(f"{class_name:15s} | "
-            f"Acertos: {class_correct}/{class_total} | "
-            f"Acuracia: {accuracy * 100:.1f}%"
-        )
-
-    # Mostrar caminho do modelo salvo
-    print("\nModelo salvo em:")
-    print(MODEL_FILE)
+# Mostrar caminhos dos arquivos salvos
+print("\nModelo salvo em:", MODEL_PATH)
+print("Matriz salva em:", CONFUSION_PATH)
