@@ -1,8 +1,8 @@
 import os
 import pandas as pd
 
-from extract import data, data_dir
-from landmarks import (
+from extract_features import data, data_dir
+from test_extract_features import (
     extract_landmarks_from_video,
     baixar_modelos
 )
