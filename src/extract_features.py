@@ -10,10 +10,13 @@ data_dir = r'\\wsl.localhost\Ubuntu\home\ester_lucena\projects\Libras_Classifica
 
 # Identifica as classes pelos nomes dos arquivos
 class_prefixes = set()
+
 for filename in os.listdir(data_dir):
+
     if filename.endswith(".mp4"):
         # Extrai o nome da classe
         match = re.match(r"[0-9]{2}([A-Za-z]+)Sinalizador", filename)
+
         if match:
             class_prefixes.add(match.group(1).lower())
 
@@ -22,12 +25,15 @@ print(f"Classes identificadas: {class_prefixes}")
 
 data = []
 for filename in os.listdir(data_dir):
+
     if filename.endswith(".mp4"):
         class_name = "Unknown"  # Classe padrão
         for prefix in class_prefixes:
+
             if prefix.lower() in filename.lower(): # Verifica o nome da classe
                 # Extrai o nome da classe
                 parts = filename.split(prefix)
+                
                 if len(parts) > 1:
                     class_name = prefix.lower()
                 else:

@@ -1,195 +1,268 @@
 import cv2
 import mediapipe as mp
-import csv
-import sys
+import numpy as np
+import os
 import urllib.request
 
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from config import DATASET_DIR, FEATURES_DIR, MODELS_DIR
+# Configuração dos modelos
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+MODELS_DIR = PROJECT_DIR / "models"
+
+HAND_MODEL_PATH = MODELS_DIR / "hand_landmarker.task"
+
+POSE_MODEL_PATH = MODELS_DIR / "pose_landmarker_lite.task"
 
 
-# Modelo oficial do MediaPipe Hand Landmarker
-MODEL_PATH = MODELS_DIR / "hand_landmarker.task"
-
-MODEL_URL = (
+HAND_MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "hand_landmarker/hand_landmarker/float16/1/"
     "hand_landmarker.task"
 )
 
-
-def baixar_modelo():
-    """Baixa o modelo caso ele ainda não exista."""
-
-    MODELS_DIR.mkdir(exist_ok=True)
-
-    if not MODEL_PATH.exists():
-        print("Baixando modelo Hand Landmarker...")
-
-        urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-
-        print("Modelo baixado com sucesso!")
-
-    else:
-        print("Modelo já existe.")
+POSE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/"
+    "pose_landmarker/pose_landmarker_lite/float16/1/"
+    "pose_landmarker_lite.task"
+)
 
 
-def extrair_landmarks(video_path, output_path):
+# Baixa os modelos se necessário
+def baixar_modelos():
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+    modelos = [
+        (HAND_MODEL_PATH, HAND_MODEL_URL),
+        (POSE_MODEL_PATH, POSE_MODEL_URL)
+    ]
+
+    for caminho, url in modelos:
+
+        if not caminho.exists():
+            print(f"Baixando modelo: {caminho.name}")
+
+            urllib.request.urlretrieve(url, caminho)
+
+            print("Download concluido!")
+        else:
+            print(f"Modelo ja existe: {caminho.name}")
+
+# Cria o detector de pose
+def criar_detector_pose():
+    options = mp.tasks.vision.PoseLandmarkerOptions(
+
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(POSE_MODEL_PATH)),
+
+        running_mode=mp.tasks.vision.RunningMode.VIDEO,
+
+        num_poses=1,
+
+        min_pose_detection_confidence=0.5,
+
+        min_pose_presence_confidence=0.5,
+
+        min_tracking_confidence=0.5
+    )
+
+    return mp.tasks.vision.PoseLandmarker.create_from_options(options)
+
+# Cria o detector de mãos
+def criar_detector_maos():
+    options = mp.tasks.vision.HandLandmarkerOptions(
+
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(HAND_MODEL_PATH)),
+
+        running_mode=mp.tasks.vision.RunningMode.VIDEO,
+
+        num_hands=2,
+
+        min_hand_detection_confidence=0.01,
+
+        min_hand_presence_confidence=0.01,
+
+        min_tracking_confidence=0.01
+    )
+
+    return mp.tasks.vision.HandLandmarker.create_from_options(options)
+
+# Salva as coordenadas dos landmarks no vetor
+def preencher_landmarks(vetor, offset, landmarks):
+
+    for landmark in landmarks:
+        vetor[offset:offset + 3] = [landmark.x, landmark.y, landmark.z]
+
+        offset += 3
+
+    return offset
+
+# Extrai os landmarks de um vídeo
+def extract_landmarks_from_video(video_path):
+
+    landmarks_list = []
+
+    # Define a quantidade de pontos
+    num_pose_landmarks = 33
+
+    num_hand_landmarks = 21
+
+    # Total de 75 pontos e 225 coordenadas por frame
+    if not os.path.exists(video_path):
+
+        print(f"Erro: video nao encontrado em {video_path}")
+
+        return []
 
     cap = cv2.VideoCapture(str(video_path))
 
     if not cap.isOpened():
-        print(f"Erro ao abrir vídeo: {video_path}")
-        return
+        print(f"Erro ao abrir video: {video_path}")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        return []
+
+    # Obtém os dados do vídeo
     fps = cap.get(cv2.CAP_PROP_FPS)
 
     if fps <= 0:
         fps = 30.0
 
-    print(f"\nProcessando: {video_path.name}")
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    # Define a amostragem dos frames
+    sample_rate = 1
+
+    if total_frames > 300:
+        sample_rate = 2
+
+    print(f"\nProcessando: {Path(video_path).name}")
+
     print(f"Total de frames: {total_frames}")
+
     print(f"FPS: {fps:.2f}")
 
-    # Configuração do MediaPipe Tasks
-    BaseOptions = mp.tasks.BaseOptions
-    HandLandmarker = mp.tasks.vision.HandLandmarker
-    HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
-    RunningMode = mp.tasks.vision.RunningMode
+    print(f"Amostragem: 1 a cada {sample_rate} frames")
 
-    options = HandLandmarkerOptions(
-        base_options=BaseOptions(
-            model_asset_path=str(MODEL_PATH)
-        ),
-        running_mode=RunningMode.VIDEO,
-        num_hands=2,
-        min_hand_detection_confidence=0.5,
-        min_hand_presence_confidence=0.5,
-        min_tracking_confidence=0.5
-    )
+    frame_count = 0
+    frames_processados = 0
 
-    num_landmarks = 21 * 3
+    # Inicializa os detectores
+    with criar_detector_pose() as pose_detector:
 
-    try:
-        with HandLandmarker.create_from_options(options) as landmarker:
+        with criar_detector_maos() as hand_detector:
 
-            with open(
-                output_path,
-                "w",
-                newline="",
-                encoding="utf-8"
-            ) as arquivo:
-
-                writer = csv.writer(arquivo)
-
-                # Cabeçalho
-                header = ["frame"]
-
-                for lado in ["esquerda", "direita"]:
-                    for i in range(21):
-                        header.extend([
-                            f"{lado}_x{i}",
-                            f"{lado}_y{i}",
-                            f"{lado}_z{i}"
-                        ])
-
-                writer.writerow(header)
-
-                frame_idx = 0
-
-                while True:
+            try:
+                while cap.isOpened():
 
                     ret, frame = cap.read()
 
                     if not ret:
                         break
 
-                    # Converte BGR para RGB
-                    rgb = cv2.cvtColor(
-                        frame,
-                        cv2.COLOR_BGR2RGB
-                    )
+                    frame_count += 1
 
-                    # Cria imagem para o MediaPipe
-                    mp_image = mp.Image(
-                        image_format=mp.ImageFormat.SRGB,
-                        data=rgb
-                    )
+                    # Seleciona os frames para processamento
+                    if (frame_count - 1) % sample_rate != 0:
+                        continue
 
-                    # Timestamp em milissegundos
-                    timestamp_ms = int(
-                        frame_idx * 1000 / fps
-                    )
+                    # Converte a imagem para RGB
+                    image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-                    resultado = landmarker.detect_for_video(
-                        mp_image,
-                        timestamp_ms
-                    )
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=image_rgb)
 
-                    esquerda = [0.0] * num_landmarks
-                    direita = [0.0] * num_landmarks
+                    # Calcula o tempo do frame
+                    timestamp_ms = int((frame_count - 1) * 1000 / fps)
 
-                    if resultado.hand_landmarks:
+                    # Detecta os pontos do corpo
+                    pose_results = (pose_detector.detect_for_video(mp_image, timestamp_ms))
 
-                        for landmarks, handedness in zip(
-                            resultado.hand_landmarks,
-                            resultado.handedness
-                        ):
+                    # Detecta os pontos das mãos
+                    hands_results = (hand_detector.detect_for_video(mp_image, timestamp_ms))
 
-                            label = handedness[0].category_name
+                    # Cria o vetor com todos os landmarks
+                    total_landmarks = (num_pose_landmarks + 2 * num_hand_landmarks)
 
-                            pontos = []
+                    all_landmarks = np.zeros(total_landmarks * 3, dtype=np.float32)
 
-                            for landmark in landmarks:
-                                pontos.extend([
-                                    landmark.x,
-                                    landmark.y,
-                                    landmark.z
-                                ])
+                    offset = 0
 
-                            if label == "Left":
-                                esquerda = pontos
-                            elif label == "Right":
-                                direita = pontos
+                    # Salva os landmarks da pose
+                    if pose_results.pose_landmarks:
+                        pose_landmarks = (pose_results.pose_landmarks[0])
 
-                    writer.writerow(
-                        [frame_idx] + esquerda + direita
-                    )
+                        offset = preencher_landmarks(all_landmarks, offset, pose_landmarks)
+                    else:
+                        offset += (num_pose_landmarks * 3)
 
-                    frame_idx += 1
+                    # Identifica a mão esquerda e a direita
+                    left_hand_landmarks = None
+                    right_hand_landmarks = None
 
-                    if frame_idx % 100 == 0:
-                        print(
-                            f"Frames processados: {frame_idx}"
-                        )
+                    if hands_results.hand_landmarks:
 
-    finally:
-        cap.release()
+                        for hand_idx, hand_landmarks in enumerate(hands_results.hand_landmarks):
 
-    print("\nExtração concluída!")
-    print(f"Arquivo salvo: {output_path}")
-    print(f"Frames extraídos: {frame_idx}")
+                            if (hand_idx < len(hands_results.handedness)):
+                                handedness = (hands_results.handedness[hand_idx][0].category_name)
 
+                                if handedness == "Left":
+                                    left_hand_landmarks = (hand_landmarks)
 
+                                elif handedness == "Right":
+                                    right_hand_landmarks = (hand_landmarks)
+
+                    # Salva os landmarks da mão esquerda
+                    if left_hand_landmarks:
+                        offset = preencher_landmarks(all_landmarks, offset, left_hand_landmarks)
+                    else:
+                        offset += (num_hand_landmarks * 3)
+
+                    # Salva os landmarks da mão direita
+                    if right_hand_landmarks:
+                        offset = preencher_landmarks(all_landmarks, offset, right_hand_landmarks)
+                    else:
+                        offset += (num_hand_landmarks * 3)
+
+                    # Adiciona os dados do frame à lista
+                    landmarks_list.append(all_landmarks.tolist())
+
+                    frames_processados += 1
+
+                    # Exibe o progresso da extração
+                    if frame_count % 30 == 0:
+
+                        if total_frames > 0:
+                            porcentagem = (frame_count / total_frames * 100)
+
+                            print(f"Processando: "f"{frame_count}/{total_frames} "
+                                f"frames ({porcentagem:.1f}%)", end="\r")
+                        else:
+                            print(f"Frames processados: "f"{frame_count}", end="\r")
+
+            finally:
+                cap.release()
+
+    # Exibe o resultado da extração
+    print(f"\nFrames processados: {frames_processados}")
+
+    print(f"Dimensao por frame: "f"{len(landmarks_list[0]) if landmarks_list else 0}")
+
+    return landmarks_list
+
+# Testa a extração em um vídeo
 if __name__ == "__main__":
+    baixar_modelos()
 
-    baixar_modelo()
+    video_path = Path(r"\\wsl.localhost\Ubuntu\home\ester_lucena\projects\Libras_Classificator\dataset\MINDS-Libras\08BanheiroSinalizador12-1.mp4")
 
-    videos = sorted(DATASET_DIR.glob("*.mp4"))
+    landmarks = extract_landmarks_from_video(video_path)
 
-    if not videos:
-        print("Nenhum vídeo encontrado no dataset.")
-        sys.exit(1)
+    if landmarks:
+        print("\nExtracao concluida!")
 
-    # Testa somente o primeiro vídeo
-    video = videos[0]
+        print("Total de frames extraidos:", len(landmarks))
 
-    FEATURES_DIR.mkdir(exist_ok=True)
+        print("Landmarks por frame:", len(landmarks[0]))
 
-    output = FEATURES_DIR / f"{video.stem}.csv"
-
-    extrair_landmarks(video, output)
+        print("Shape:", np.array(landmarks).shape)
